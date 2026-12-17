@@ -1,5 +1,6 @@
 package io.github.opendonationassistant.integration;
 
+import io.github.opendonationassistant.commons.problem.ApiProblem;
 import io.github.opendonationassistant.rabbit.AsyncTokenRPC;
 import io.github.opendonationassistant.rabbit.TokenRPC;
 import jakarta.inject.Inject;
@@ -7,7 +8,7 @@ import jakarta.inject.Singleton;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import org.jspecify.annotations.Nullable;
-import org.zalando.problem.Problem;
+import org.zalando.problem.Status;
 
 @Singleton
 public class KickClientFactory {
@@ -16,10 +17,7 @@ public class KickClientFactory {
   private final AsyncTokenRPC asyncTokenRPC;
 
   @Inject
-  public KickClientFactory(
-    KickDataClient client,
-    AsyncTokenRPC asyncTokenRPC
-  ) {
+  public KickClientFactory(KickDataClient client, AsyncTokenRPC asyncTokenRPC) {
     this.client = client;
     this.asyncTokenRPC = asyncTokenRPC;
   }
@@ -38,7 +36,12 @@ public class KickClientFactory {
       .map(TokenRPC.TokenResponse::token)
       .map(token -> "Bearer " + token)
       .orElseThrow(() ->
-        Problem.builder().withTitle("Can't obtain access token").build()
+        ApiProblem.of(
+          Status.UNAUTHORIZED,
+          "upstream_unauthorized",
+          "Kick authorization failed",
+          "No access token is available for the linked Kick account, re-link Kick and try again."
+        )
       );
   }
 }

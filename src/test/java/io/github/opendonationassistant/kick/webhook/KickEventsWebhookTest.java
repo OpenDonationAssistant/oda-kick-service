@@ -3,36 +3,28 @@ package io.github.opendonationassistant.kick.webhook;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.isNull;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.github.opendonationassistant.kick.account.KickAccount;
+import io.github.opendonationassistant.kick.account.KickAccountData;
 import io.github.opendonationassistant.kick.account.KickAccountRepository;
-import io.github.opendonationassistant.kick.events.KickRewardEvent;
 import io.github.opendonationassistant.kick.metrics.KickMetrics;
 import io.github.opendonationassistant.kick.reward.repository.KickReward;
-import io.github.opendonationassistant.rabbit.RabbitClient;
+import io.github.opendonationassistant.kick.webhook.KickEventsWebhook.KickRewardPayload;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import io.micronaut.scheduling.annotation.ExecuteOn;
 import io.micronaut.serde.ObjectMapper;
 import io.micronaut.test.extensions.junit5.annotation.MicronautTest;
 import jakarta.inject.Inject;
-import jakarta.inject.Named;
-import java.io.IOException;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -50,37 +42,55 @@ public class KickEventsWebhookTest {
     }
     """;
 
-  private static final String REWARD_BODY = rewardBody("accepted", "song");
-  private static final String REWARD_BODY_PENDING = rewardBody("pending", "song");
-  private static final String REWARD_BODY_REJECTED = rewardBody("rejected", "song");
-  private static final String REWARD_BODY_OTHER_INPUT = rewardBody(
-    "accepted",
-    "beer"
-  );
-  private static final String REWARD_BODY_OTHER_REDEMPTION = rewardBody(
-    "accepted",
-    "song",
-    "redemption-2"
-  );
-
-  private static final String REWARD_BODY_PENDING_WITHOUT_ID =
-    """
-    {
-      "user_input": "song",
-      "status": "pending",
-      "reward": {"title": "Song", "id": "reward-1", "cost": 100},
-      "redeemer": {"user_id": "redeemer-1", "username": "donor"},
-      "broadcaster": {"user_id": "broadcaster-1", "username": "streamer"}
-    }
-    """;
+  private static final String REWARD_BODY = rewardBody("pending", "song");
 
   private static final String REWARD_BODY_WITHOUT_BROADCASTER =
     """
     {
       "user_input": "song",
-      "status": "accepted",
+      "status": "pending",
       "reward": {"title": "Song", "id": "reward-1", "cost": 100},
       "redeemer": {"user_id": "redeemer-1", "username": "donor"}
+    }
+    """;
+
+  private static final String SUBSCRIPTION_TYPE = "channel.subscription.new";
+  private static final String RENEWAL_TYPE = "channel.subscription.renewal";
+  private static final String GIFTS_TYPE = "channel.subscription.gifts";
+  private static final Instant CREATED_AT = Instant.parse(
+    "2026-01-01T00:00:00Z"
+  );
+  private static final Instant EXPIRES_AT = Instant.parse("2026-02-01T00:00:00Z");
+  private static final KickAccountData ACCOUNT_DATA = new KickAccountData(
+    "id-1",
+    "broadcaster-1",
+    "streamer",
+    "rec",
+    "rt-1"
+  );
+
+  private static final String SUBSCRIPTION_BODY =
+    """
+    {
+      "broadcaster": {"user_id": "broadcaster-1", "username": "streamer"},
+      "subscriber": {"user_id": "subscriber-1", "username": "Sub"},
+      "duration": 1,
+      "created_at": "2026-01-01T00:00:00Z",
+      "expires_at": "2026-02-01T00:00:00Z"
+    }
+    """;
+
+  private static final String GIFTS_BODY =
+    """
+    {
+      "broadcaster": {"user_id": "broadcaster-1", "username": "streamer"},
+      "gifter": {"user_id": "gifter-1", "username": "Gifter"},
+      "giftees": [
+        {"user_id": "giftee-1", "username": "First"},
+        {"user_id": "giftee-2", "username": "Second"}
+      ],
+      "created_at": "2026-01-01T00:00:00Z",
+      "expires_at": "2026-02-01T00:00:00Z"
     }
     """;
 
@@ -90,7 +100,6 @@ public class KickEventsWebhookTest {
   );
   private final KickAccount account = mock(KickAccount.class);
   private final KickReward reward = mock(KickReward.class);
-  private final RabbitClient eventsRabbit = mock(RabbitClient.class);
 
   @Inject
   ObjectMapper mapper;
@@ -99,11 +108,11 @@ public class KickEventsWebhookTest {
 
   @BeforeEach
   public void setUp() {
+    when(account.data()).thenReturn(ACCOUNT_DATA);
     webhook = new KickEventsWebhook(
       accounts,
       mapper,
-      new KickMetrics(registry),
-      eventsRabbit
+      new KickMetrics(registry)
     );
   }
 
@@ -162,59 +171,19 @@ public class KickEventsWebhookTest {
   }
 
   @Test
-  public void rewardIsLookedUpByIdAndAskedToAddMedia() throws IOException {
-    accountsReturn(Optional.of(account));
-    givenReward();
-
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY_PENDING).join();
-
-    verify(account).reward("reward-1");
-    verify(reward).addMedia("redemption-1", "song", "donor", "Song");
-    assertEquals("pending", capturedRewardEvent().status());
-  }
-
-  @Test
-  public void addsMediaOnlyForPendingRedemptions() throws IOException {
+  public void rewardIsLookedUpByIdAndDelegatedToExecute() {
     accountsReturn(Optional.of(account));
     givenReward();
 
     webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY_REJECTED).join();
 
-    verify(reward, never()).addMedia(any(), any(), any(), any());
-    var events = capturedRewardEvents(2);
-    assertEquals("accepted", events.get(0).status());
-    assertEquals("rejected", events.get(1).status());
-  }
-
-  @Test
-  public void passesAMissingRedemptionIdToTheReward() {
-    accountsReturn(Optional.of(account));
-    givenReward();
-
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY_PENDING_WITHOUT_ID).join();
-
-    verify(reward).addMedia(
-      isNull(),
-      anyString(),
-      anyString(),
-      anyString()
-    );
-  }
-
-  @Test
-  public void brokerFailureDoesNotFailTheWebhook() throws IOException {
-    accountsReturn(Optional.of(account));
-    givenReward();
-    doThrow(new IOException("broker down"))
-      .when(eventsRabbit)
-      .sendEvent(any());
-
-    assertDoesNotThrow(() ->
-      webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join()
-    );
-
-    verify(reward, never()).addMedia(any(), any(), any(), any());
+    verify(account).reward("reward-1");
+    var payload = capturedPayload();
+    assertEquals("redemption-1", payload.redemptionId());
+    assertEquals("song", payload.input());
+    assertEquals("pending", payload.status());
+    assertEquals("reward-1", payload.reward().id());
+    assertEquals("donor", payload.redeemer().username());
   }
 
   @Test
@@ -225,97 +194,81 @@ public class KickEventsWebhookTest {
     webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
 
     verifyNoInteractions(reward);
-    verifyNoInteractions(eventsRabbit);
   }
 
   @Test
-  public void rewardEventCarriesTheRedemptionDetails() throws IOException {
+  public void theWebhookCompletesOnlyAfterTheRewardFinishes() {
     accountsReturn(Optional.of(account));
     givenReward();
+    var execution = new CompletableFuture<Void>();
+    when(reward.execute(any())).thenReturn(execution);
 
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
+    var response = webhook.webhook(REWARD_TYPE, "1", REWARD_BODY);
 
-    var event = capturedRewardEvent();
-    assertEquals("rec", event.recipientId());
-    assertEquals("donor", event.username());
-    assertEquals("Song", event.rewardTitle());
-    assertEquals("reward-1", event.rewardId());
-    assertEquals("song", event.input());
-    assertEquals("accepted", event.status());
-    assertEquals(Integer.valueOf(100), event.cost());
-    assertEquals("redeemer-1", event.redeemerId());
-    assertNotNull(event.id());
-    assertNotNull(event.timestamp());
+    assertFalse(response.isDone());
+    execution.complete(null);
+    assertDoesNotThrow(() -> response.join());
   }
 
   @Test
-  public void sameRedemptionProducesSameEventId() throws IOException {
+  public void passesTheSubscriptionToTheAccount() {
     accountsReturn(Optional.of(account));
-    givenReward();
 
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
+    webhook.webhook(SUBSCRIPTION_TYPE, "1", SUBSCRIPTION_BODY).join();
 
-    var events = capturedRewardEvents(2);
-    assertEquals(events.get(0).id(), events.get(1).id());
+    verify(account).handleSubscription(
+      "subscriber-1",
+      "Sub",
+      1,
+      CREATED_AT,
+      EXPIRES_AT
+    );
   }
 
   @Test
-  public void differentRedemptionStatusProducesDifferentEventId() throws IOException {
+  public void passesTheRenewalToTheAccount() {
     accountsReturn(Optional.of(account));
-    givenReward();
 
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY_REJECTED).join();
+    webhook.webhook(RENEWAL_TYPE, "1", SUBSCRIPTION_BODY).join();
 
-    var events = capturedRewardEvents(2);
-    assertNotEquals(events.get(0).id(), events.get(1).id());
+    verify(account).handleSubscription(
+      "subscriber-1",
+      "Sub",
+      1,
+      CREATED_AT,
+      EXPIRES_AT
+    );
   }
 
   @Test
-  public void differentUserInputProducesDifferentEventId() throws IOException {
+  public void passesEveryGiftedSubscriberToTheAccount() {
     accountsReturn(Optional.of(account));
-    givenReward();
 
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY_OTHER_INPUT).join();
+    webhook.webhook(GIFTS_TYPE, "1", GIFTS_BODY).join();
 
-    var events = capturedRewardEvents(2);
-    assertNotEquals(events.get(0).id(), events.get(1).id());
-  }
-
-  @Test
-  public void differentRedemptionsProduceDifferentEventIds()
-    throws IOException {
-    accountsReturn(Optional.of(account));
-    givenReward();
-
-    webhook.webhook(REWARD_TYPE, "1", REWARD_BODY).join();
-    webhook
-      .webhook(REWARD_TYPE, "1", REWARD_BODY_OTHER_REDEMPTION)
-      .join();
-
-    var events = capturedRewardEvents(2);
-    assertNotEquals(events.get(0).id(), events.get(1).id());
+    verify(account).handleSubscriptionGift(
+      "Gifter",
+      2,
+      CREATED_AT,
+      List.of(
+        new KickAccount.Subscriber("giftee-1", "First"),
+        new KickAccount.Subscriber("giftee-2", "Second")
+      ),
+      EXPIRES_AT
+    );
   }
 
   private void givenReward() {
     when(account.reward("reward-1")).thenReturn(Optional.of(reward));
-    when(reward.recipientId()).thenReturn("rec");
-    when(reward.addMedia(any(), any(), any(), any())).thenReturn(
+    when(reward.execute(any())).thenReturn(
       CompletableFuture.completedFuture(null)
     );
   }
 
-  private KickRewardEvent capturedRewardEvent() throws IOException {
-    return capturedRewardEvents(1).get(0);
-  }
-
-  private List<KickRewardEvent> capturedRewardEvents(int count)
-    throws IOException {
-    var captor = ArgumentCaptor.forClass(KickRewardEvent.class);
-    verify(eventsRabbit, times(count)).sendEvent(captor.capture());
-    return captor.getAllValues();
+  private KickRewardPayload capturedPayload() {
+    var captor = ArgumentCaptor.forClass(KickRewardPayload.class);
+    verify(reward).execute(captor.capture());
+    return captor.getValue();
   }
 
   private void accountsReturn(Optional<KickAccount> result) {

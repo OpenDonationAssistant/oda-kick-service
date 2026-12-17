@@ -2,7 +2,8 @@ package io.github.opendonationassistant.kick.account;
 
 import io.github.opendonationassistant.integration.KickClientFactory;
 import io.github.opendonationassistant.integration.media.MediaRPC;
-import io.github.opendonationassistant.kick.reward.repository.RewardDataRepository;
+import io.github.opendonationassistant.kick.reward.repository.KickRewardDataRepository;
+import io.github.opendonationassistant.kick.subscription.SubscribersDataRepository;
 import io.github.opendonationassistant.rabbit.RabbitClient;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
@@ -14,23 +15,26 @@ import java.util.concurrent.CompletableFuture;
 public class KickAccountRepository {
 
   private final KickAccountDataRepository repository;
-  private final RewardDataRepository rewardRepository;
+  private final KickRewardDataRepository rewardRepository;
   private final KickClientFactory kickFactory;
   private final MediaRPC media;
+  private final SubscribersDataRepository subscribers;
   private final RabbitClient eventsRabbit;
 
   @Inject
   public KickAccountRepository(
     KickAccountDataRepository repository,
     KickClientFactory kickFactory,
-    RewardDataRepository rewardRepository,
+    KickRewardDataRepository rewardRepository,
     MediaRPC media,
+    SubscribersDataRepository subscribers,
     @Named("events") RabbitClient eventsRabbit
   ) {
     this.rewardRepository = rewardRepository;
     this.kickFactory = kickFactory;
     this.repository = repository;
     this.media = media;
+    this.subscribers = subscribers;
     this.eventsRabbit = eventsRabbit;
   }
 
@@ -79,6 +83,7 @@ public class KickAccountRepository {
       rewardRepository,
       kickFactory,
       media,
+      subscribers,
       eventsRabbit,
       data
     );

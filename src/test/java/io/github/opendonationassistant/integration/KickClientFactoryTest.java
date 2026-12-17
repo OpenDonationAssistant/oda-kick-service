@@ -18,6 +18,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import org.junit.jupiter.api.Test;
 import org.zalando.problem.Problem;
+import org.zalando.problem.Status;
 
 public class KickClientFactoryTest {
 
@@ -84,6 +85,8 @@ public class KickClientFactoryTest {
     var thrown = assertThrows(CompletionException.class, created::join);
 
     var problem = assertInstanceOf(Problem.class, thrown.getCause());
-    assertEquals("Can't obtain access token", problem.getTitle());
+    assertEquals("Kick authorization failed", problem.getTitle());
+    assertEquals(Status.UNAUTHORIZED, problem.getStatus());
+    assertEquals("upstream_unauthorized", problem.getParameters().get("code"));
   }
 }

@@ -22,7 +22,8 @@ import io.github.opendonationassistant.kick.account.KickAccount;
 import io.github.opendonationassistant.kick.account.KickAccountData;
 import io.github.opendonationassistant.kick.account.KickAccountRepository;
 import io.github.opendonationassistant.kick.listener.handlers.SendKickMessageHandler.SendKickMessageCommand;
-import io.github.opendonationassistant.kick.reward.repository.RewardDataRepository;
+import io.github.opendonationassistant.kick.reward.repository.KickRewardDataRepository;
+import io.github.opendonationassistant.kick.subscription.SubscribersDataRepository;
 import io.github.opendonationassistant.rabbit.RabbitClient;
 import io.micronaut.serde.ObjectMapper;
 import java.util.Objects;
@@ -53,9 +54,10 @@ public class SendKickMessageHandlerTest {
   // KickAccount (sendMessage posts to data().kickId()), so mocking it would hide
   // exactly the behaviour these tests are about.
   private final KickAccount account = new KickAccount(
-    mock(RewardDataRepository.class),
+    mock(KickRewardDataRepository.class),
     kickFactory,
     mock(MediaRPC.class),
+    mock(SubscribersDataRepository.class),
     mock(RabbitClient.class),
     new KickAccountData(
       "id-1",

@@ -11,6 +11,7 @@ import static org.mockserver.model.HttpResponse.response;
 
 import io.github.opendonationassistant.integration.KickDataClient.FailedRedemption;
 import io.github.opendonationassistant.integration.KickDataClient.RejectRedemptionsRequest;
+import io.github.opendonationassistant.integration.KickDataClient.RewardUpdateRequest;
 import io.github.opendonationassistant.integration.KickDataClient.SendChatMessageRequest;
 import io.micronaut.context.ApplicationContext;
 import io.micronaut.core.type.Argument;
@@ -38,6 +39,8 @@ public class KickDataClientMockServerTest {
   private static final String CHAT_PATH = "/public/v1/chat";
   private static final String REJECT_REDEMPTIONS_PATH =
     "/public/v1/channels/rewards/redemptions/reject";
+  private static final String REWARD_PATH =
+    "/public/v1/channels/rewards/reward-1";
   private static final String TOKEN = "Bearer token-1";
 
   private static final ObjectMapper mapper = ObjectMapper.getDefault();
@@ -286,6 +289,56 @@ public class KickDataClientMockServerTest {
     assertEquals(
       new FailedRedemption("redemption-1", "NOT_PENDING"),
       failures.get(0)
+    );
+  }
+
+  @Test
+  public void updatesChannelRewardWithPatch() throws IOException {
+    mockServer
+      .when(request().withMethod("PATCH").withPath(REWARD_PATH))
+      .respond(
+        response()
+          .withStatusCode(200)
+          .withHeader("Content-Type", "application/json")
+          .withBody("{\"data\":{\"id\":\"reward-1\"}}")
+      );
+
+    client
+      .updateReward(TOKEN, "reward-1", new RewardUpdateRequest("New song", 250))
+      .join();
+
+    var recorded = mockServer.retrieveRecordedRequests(
+      request().withMethod("PATCH").withPath(REWARD_PATH)
+    );
+    assertEquals(1, recorded.length);
+    assertEquals(TOKEN, recorded[0].getFirstHeader("Authorization"));
+
+    var body = Objects.requireNonNull(
+      mapper.readValue(
+        recorded[0].getBodyAsString(),
+        Argument.mapOf(String.class, Object.class)
+      )
+    );
+    assertEquals("New song", body.get("title"));
+    assertEquals(250, body.get("cost"));
+    assertEquals(2, body.size(), recorded[0].getBodyAsString());
+  }
+
+  @Test
+  public void completesExceptionallyWhenKickRejectsTheRewardUpdate() {
+    mockServer
+      .when(request().withMethod("PATCH").withPath(REWARD_PATH))
+      .respond(
+        response()
+          .withStatusCode(403)
+          .withHeader("Content-Type", "application/json")
+          .withBody("{\"data\":null,\"message\":\"Forbidden\"}")
+      );
+
+    assertThrows(CompletionException.class, () ->
+      client
+        .updateReward(TOKEN, "reward-1", new RewardUpdateRequest("Song", 100))
+        .join()
     );
   }
 }

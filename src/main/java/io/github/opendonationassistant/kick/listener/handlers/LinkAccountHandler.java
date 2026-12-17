@@ -2,21 +2,25 @@ package io.github.opendonationassistant.kick.listener.handlers;
 
 import com.fasterxml.uuid.Generators;
 import io.github.opendonationassistant.events.AbstractMessageHandler;
-import io.github.opendonationassistant.kick.account.KickAccount;
 import io.github.opendonationassistant.kick.account.KickAccountRepository;
 import io.micronaut.serde.ObjectMapper;
 import io.micronaut.serde.annotation.Serdeable;
+import io.micronaut.validation.Validated;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 import java.io.IOException;
-import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 @Singleton
+@Validated
 public class LinkAccountHandler
   extends AbstractMessageHandler<LinkAccountHandler.LinkKickAccount> {
 
   private final KickAccountRepository repository;
 
+  @Inject
   public LinkAccountHandler(
     ObjectMapper mapper,
     KickAccountRepository repository
@@ -27,14 +31,14 @@ public class LinkAccountHandler
 
   @Serdeable
   public static record LinkKickAccount(
-    String kickId,
-    String username,
-    String recipientId,
-    String refreshTokenId
+    @NotBlank String kickId,
+    @NotBlank String username,
+    @NotBlank String recipientId,
+    @NotBlank String refreshTokenId
   ) {}
 
   @Override
-  public void handle(LinkKickAccount message) throws IOException {
+  public void handle(@Valid LinkKickAccount message) throws IOException {
     repository
       .findByRecipientIdAndRefreshTokenId(
         message.recipientId(),
@@ -55,5 +59,10 @@ public class LinkAccountHandler
         );
       })
       .join();
+  }
+
+  @Override
+  public Class<LinkKickAccount> payloadClass() {
+    return LinkKickAccount.class;
   }
 }

@@ -4,6 +4,7 @@ import io.github.opendonationassistant.commons.logging.ODALogger;
 import io.github.opendonationassistant.events.AbstractMessageHandler;
 import io.github.opendonationassistant.kick.account.KickAccount;
 import io.github.opendonationassistant.kick.account.KickAccountRepository;
+import io.github.opendonationassistant.kick.reward.repository.KickRewardAccessRuleData;
 import io.github.opendonationassistant.rabbit.Exchange;
 import io.micronaut.rabbitmq.annotation.Queue;
 import io.micronaut.rabbitmq.annotation.RabbitListener;
@@ -13,6 +14,7 @@ import jakarta.inject.Inject;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 
 @RabbitListener
@@ -113,7 +115,49 @@ public class WidgetChangedEventListener
     if (cost == null) {
       return;
     }
-    account.createReward(widgetId, "media", title, cost).join();
+    var allowRule = findAccessRule(
+      properties,
+      "music-" + system + "-request-allow"
+    );
+    account.updateRewardsAllowRule(widgetId, allowRule).join();
+    syncReward(widgetId, title, cost, allowRule, account);
+  }
+
+  private void syncReward(
+    String widgetId,
+    String title,
+    Integer cost,
+    KickRewardAccessRuleData allowRule,
+    KickAccount account
+  ) {
+    try {
+      account.syncReward(widgetId, "media", title, cost, allowRule).join();
+    } catch (RuntimeException e) {
+      log.error(
+        "Failed to sync the kick reward of the widget",
+        Map.of(
+          "widgetId",
+          Objects.toString(widgetId, ""),
+          "recipientId",
+          Objects.toString(account.data().recipientId(), ""),
+          "error",
+          Objects.toString(e.getMessage(), "unknown error")
+        )
+      );
+    }
+  }
+
+  private KickRewardAccessRuleData findAccessRule(
+    List<WidgetProperty> properties,
+    String name
+  ) {
+    return properties
+      .stream()
+      .filter(property -> name.equals(property.name()))
+      .findFirst()
+      .map(WidgetProperty::value)
+      .map(KickRewardAccessRuleData::from)
+      .orElseGet(KickRewardAccessRuleData::allowingAll);
   }
 
   private boolean findBoolProperty(

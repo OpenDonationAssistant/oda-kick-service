@@ -5,13 +5,13 @@ import io.micronaut.core.convert.format.Format;
 import io.micronaut.http.annotation.Body;
 import io.micronaut.http.annotation.Delete;
 import io.micronaut.http.annotation.Header;
+import io.micronaut.http.annotation.Patch;
 import io.micronaut.http.annotation.Post;
 import io.micronaut.http.annotation.QueryValue;
 import io.micronaut.http.client.annotation.Client;
 import io.micronaut.serde.annotation.Serdeable;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-
 import org.jspecify.annotations.Nullable;
 
 @Client("kick-data")
@@ -32,6 +32,13 @@ public interface KickDataClient {
   CompletableFuture<DataWrapper<Created>> createReward(
     @Header("Authorization") String token,
     @Body RewardRequest request
+  );
+
+  @Patch("/public/v1/channels/rewards/{id}")
+  CompletableFuture<Void> updateReward(
+    @Header("Authorization") String token,
+    String id,
+    @Body RewardUpdateRequest request
   );
 
   @Delete("/public/v1/channels/rewards/{id}")
@@ -60,6 +67,9 @@ public interface KickDataClient {
     @JsonProperty("is_user_input_required") Boolean isUserInputRequired,
     @Nullable String backgroundColor
   ) {}
+
+  @Serdeable
+  public static record RewardUpdateRequest(String title, Integer cost) {}
 
   @Serdeable
   public static record SubscriptionRequest(

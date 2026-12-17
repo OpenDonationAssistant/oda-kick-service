@@ -6,6 +6,7 @@ import io.github.opendonationassistant.integration.KickDataClient.DataWrapper;
 import io.github.opendonationassistant.integration.KickDataClient.FailedRedemption;
 import io.github.opendonationassistant.integration.KickDataClient.RejectRedemptionsRequest;
 import io.github.opendonationassistant.integration.KickDataClient.RewardRequest;
+import io.github.opendonationassistant.integration.KickDataClient.RewardUpdateRequest;
 import io.github.opendonationassistant.integration.KickDataClient.SendChatMessageRequest;
 import io.github.opendonationassistant.integration.KickDataClient.SendChatMessageResponse;
 import io.github.opendonationassistant.integration.KickDataClient.SubscriptionRequest;
@@ -36,6 +37,13 @@ public class KickClient {
     RewardRequest request
   ) {
     return client.createReward(token, request);
+  }
+
+  public CompletableFuture<Void> updateReward(
+    String id,
+    RewardUpdateRequest request
+  ) {
+    return client.updateReward(token, id, request);
   }
 
   public CompletableFuture<Void> deleteReward(String id) {

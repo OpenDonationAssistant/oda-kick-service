@@ -4,10 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import io.github.opendonationassistant.commons.logging.ODALogger;
 import io.github.opendonationassistant.kick.account.KickAccount;
 import io.github.opendonationassistant.kick.account.KickAccountRepository;
-import io.github.opendonationassistant.kick.events.KickRewardEvent;
 import io.github.opendonationassistant.kick.metrics.KickMetrics;
-import io.github.opendonationassistant.kick.reward.repository.KickReward;
-import io.github.opendonationassistant.rabbit.RabbitClient;
 import io.micronaut.http.annotation.Body;
 import io.micronaut.http.annotation.Controller;
 import io.micronaut.http.annotation.Header;
@@ -18,17 +15,13 @@ import io.micronaut.serde.ObjectMapper;
 import io.micronaut.serde.annotation.Serdeable;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.inject.Inject;
-import jakarta.inject.Named;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiFunction;
 import java.util.function.Function;
-import org.jspecify.annotations.Nullable;
 
 @Controller
 public class KickEventsWebhook {
@@ -37,19 +30,16 @@ public class KickEventsWebhook {
   private final KickAccountRepository accountRepository;
   private final ObjectMapper mapper;
   private final KickMetrics metrics;
-  private final RabbitClient eventsRabbit;
 
   @Inject
   public KickEventsWebhook(
     KickAccountRepository accountRepository,
     ObjectMapper mapper,
-    KickMetrics metrics,
-    @Named("events") RabbitClient eventsRabbit
+    KickMetrics metrics
   ) {
     this.accountRepository = accountRepository;
     this.mapper = mapper;
     this.metrics = metrics;
-    this.eventsRabbit = eventsRabbit;
   }
 
   @Post("/kick/events")
@@ -130,9 +120,6 @@ public class KickEventsWebhook {
         return action.apply(it.get(), payload);
       });
     } catch (Exception e) {
-      // SerdeException/JsonSyntaxException extend IOException, while missing
-      // record components and other incomplete payloads surface as
-      // RuntimeException; both mean the delivery is invalid.
       log.error(
         "Failed to parse %s event".formatted(type),
         Map.of("type", type, "error", Objects.toString(e.getMessage(), ""))
@@ -193,9 +180,11 @@ public class KickEventsWebhook {
       payload -> payload.broadcaster().id(),
       (account, payload) -> {
         account.handleSubscription(
+          payload.subscriber().id(),
           payload.subscriber().username(),
           payload.duration(),
-          payload.createdAt()
+          payload.createdAt(),
+          payload.expiresAt()
         );
         return completed();
       }
@@ -215,7 +204,15 @@ public class KickEventsWebhook {
         account.handleSubscriptionGift(
           payload.gifter().username(),
           payload.giftees().size(),
-          payload.createdAt()
+          payload.createdAt(),
+          payload
+            .giftees()
+            .stream()
+            .map(giftee ->
+              new KickAccount.Subscriber(giftee.id(), giftee.username())
+            )
+            .toList(),
+          payload.expiresAt()
         );
         return completed();
       }
@@ -238,19 +235,8 @@ public class KickEventsWebhook {
   ) {
     return account
       .reward(event.reward().id())
-      .map(reward -> {
-        var media = isPending(event)
-          ? reward.addMedia(
-              event.redemptionId(),
-              event.input(),
-              event.redeemer().username(),
-              event.reward().title()
-            )
-          : completed();
-        return media.thenRun(() -> sendEvent(rewardEvent(reward, event)));
-      })
+      .map(reward -> reward.execute(event))
       .orElseGet(() -> {
-        // TODO send reward event anyway even if account not found
         log.info("reward not found", Map.of("rewardId", event.reward().id()));
         return completed();
       });
@@ -258,69 +244,6 @@ public class KickEventsWebhook {
 
   private static CompletableFuture<Void> completed() {
     return CompletableFuture.completedFuture(null);
-  }
-
-  private KickRewardEvent rewardEvent(
-    KickReward reward,
-    KickRewardPayload event
-  ) {
-    return new KickRewardEvent(
-      redemptionEventId(reward.recipientId(), event),
-      reward.recipientId(),
-      event.redeemer().username(),
-      event.reward().title(),
-      event.reward().id(),
-      event.input(),
-      event.status(),
-      event.reward().cost(),
-      event.redeemer().id(),
-      Instant.now()
-    );
-  }
-
-  private static String redemptionEventId(
-    String recipientId,
-    KickRewardPayload event
-  ) {
-    var identity = new StringBuilder()
-      .append(recipientId)
-      .append(':')
-      .append(event.reward().id())
-      .append(':')
-      .append(event.redeemer().id())
-      .append(':')
-      .append(event.input())
-      .append(':')
-      .append(event.status());
-    var redemptionId = event.redemptionId();
-    if (redemptionId != null && !redemptionId.isBlank()) {
-      // The redemption id separates two redemptions that look identical in
-      // every other component (same viewer, reward, input and status).
-      identity.append(':').append(redemptionId);
-    }
-    return UUID.nameUUIDFromBytes(
-      identity.toString().getBytes(StandardCharsets.UTF_8)
-    ).toString();
-  }
-
-  private static boolean isPending(KickRewardPayload event) {
-    return "pending".equalsIgnoreCase(event.status());
-  }
-
-  private void sendEvent(KickRewardEvent event) {
-    try {
-      eventsRabbit.sendEvent(event);
-    } catch (Exception e) {
-      log.error(
-        "Failed to send reward event",
-        Map.of(
-          "error",
-          Objects.toString(e.getMessage(), "Unknown error"),
-          "recipientId",
-          event.recipientId()
-        )
-      );
-    }
   }
 
   private CompletableFuture<Void> handleLivestreamMetadataUpdated(
@@ -365,7 +288,7 @@ public class KickEventsWebhook {
 
   @Serdeable
   public static record KickRewardPayload(
-    @JsonProperty("id") @Nullable String redemptionId,
+    @JsonProperty("id") String redemptionId,
     @JsonProperty("user_input") String input,
     String status,
     Reward reward,

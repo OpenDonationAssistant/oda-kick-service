@@ -2,61 +2,161 @@ package io.github.opendonationassistant.kick.reward.repository;
 
 import io.github.opendonationassistant.commons.logging.ODALogger;
 import io.github.opendonationassistant.integration.KickClient;
-import io.github.opendonationassistant.integration.KickClientFactory;
 import io.github.opendonationassistant.integration.KickDataClient.DataWrapper;
 import io.github.opendonationassistant.integration.KickDataClient.FailedRedemption;
-import io.github.opendonationassistant.integration.KickDataClient.SendChatMessageRequest;
 import io.github.opendonationassistant.integration.KickDataClient.SendChatMessageResponse;
 import io.github.opendonationassistant.integration.media.MediaRPC;
+import io.github.opendonationassistant.kick.account.KickAccount;
+import io.github.opendonationassistant.kick.events.KickRewardEvent;
+import io.github.opendonationassistant.kick.subscription.SubscribersDataRepository;
+import io.github.opendonationassistant.kick.webhook.KickEventsWebhook.KickRewardPayload;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
 public class KickReward {
 
   private static final String SYSTEM = "kick";
-  private static final String CHAT_MESSAGE_TYPE = "user";
+  private static final String EVENT_TYPE = "reward";
   private static final int MAX_REASON_LENGTH = 150;
 
   public enum RefundResult {
     REFUNDED,
     ALREADY_RESOLVED,
-    FAILED
+    FAILED,
   }
 
   private final ODALogger log = new ODALogger(this);
-  private final RewardData data;
-  private final String recipientId;
-  private final String refreshTokenId;
-  private final String kickId;
+  private final KickRewardData data;
+  private final KickAccount account;
   private final MediaRPC media;
-  private final KickClientFactory kickFactory;
+  private final KickRewardAccessRule accessRule;
 
   public KickReward(
-    RewardData data,
-    String recipientId,
-    String refreshTokenId,
-    String kickId,
+    KickRewardData data,
+    KickAccount account,
     MediaRPC media,
-    KickClientFactory kickFactory
+    SubscribersDataRepository subscribers
   ) {
     this.data = data;
-    this.recipientId = recipientId;
-    this.refreshTokenId = refreshTokenId;
-    this.kickId = kickId;
+    this.account = account;
     this.media = media;
-    this.kickFactory = kickFactory;
+    this.accessRule = new KickRewardAccessRule(data.allowRule(), subscribers);
   }
 
-  public RewardData data() {
+  public KickRewardData data() {
     return data;
   }
 
+  public KickAccount account() {
+    return account;
+  }
+
+  public KickRewardAccessRule accessRule() {
+    return accessRule;
+  }
+
   public String recipientId() {
-    return recipientId;
+    return account.data().recipientId();
+  }
+
+  public CompletableFuture<Void> execute(KickRewardPayload payload) {
+    if (!isPending(payload)) {
+      return CompletableFuture.completedFuture(null).thenRun(() ->
+        publishEvent(payload)
+      );
+    }
+    var denial = accessRule.denial(
+      recipientId(),
+      new KickRewardAccessRule.Redeemer(
+        payload.redeemer().id(),
+        payload.redeemer().username()
+      ),
+      payload.broadcaster().id()
+    );
+    if (denial != null) {
+      logDenied(payload, denial);
+      return denyAccess(payload.redemptionId(), payload.redeemer().username());
+    }
+    return addMedia(
+      payload.redemptionId(),
+      payload.input(),
+      payload.redeemer().username(),
+      payload.reward().title()
+    ).thenRun(() -> publishEvent(payload));
+  }
+
+  private void logDenied(
+    KickRewardPayload payload,
+    KickRewardAccessRule.Denial denial
+  ) {
+    log.info(
+      "Reward activation denied by the access rule",
+      Map.of(
+        "recipientId",
+        recipientId(),
+        "rewardId",
+        Objects.toString(payload.reward().id(), ""),
+        "mode",
+        Objects.toString(data.allowRule().mode(), ""),
+        "requester",
+        Objects.toString(payload.redeemer().username(), ""),
+        "redemptionId",
+        Objects.toString(payload.redemptionId(), ""),
+        "deniedBy",
+        denial.label()
+      )
+    );
+  }
+
+  private void publishEvent(KickRewardPayload payload) {
+    account.sendEvent(rewardEvent(payload), EVENT_TYPE);
+  }
+
+  private KickRewardEvent rewardEvent(KickRewardPayload payload) {
+    return new KickRewardEvent(
+      redemptionEventId(payload),
+      recipientId(),
+      payload.redeemer().username(),
+      payload.reward().title(),
+      payload.reward().id(),
+      payload.input(),
+      payload.status(),
+      payload.reward().cost(),
+      payload.redeemer().id(),
+      Instant.now()
+    );
+  }
+
+  private String redemptionEventId(KickRewardPayload payload) {
+    var identity = new StringBuilder()
+      .append(recipientId())
+      .append(':')
+      .append(payload.reward().id())
+      .append(':')
+      .append(payload.redeemer().id())
+      .append(':')
+      .append(payload.input())
+      .append(':')
+      .append(payload.status());
+    var redemptionId = payload.redemptionId();
+    if (redemptionId != null && !redemptionId.isBlank()) {
+      identity.append(':').append(redemptionId);
+    }
+    return UUID.nameUUIDFromBytes(
+      identity.toString().getBytes(StandardCharsets.UTF_8)
+    ).toString();
+  }
+
+  private static boolean isPending(KickRewardPayload payload) {
+    return "pending".equalsIgnoreCase(payload.status());
   }
 
   public CompletableFuture<Void> addMedia(
@@ -70,20 +170,16 @@ public class KickReward {
         "Can't add media: reward redemption has no id",
         Map.of(
           "recipientId",
-          recipientId,
+          recipientId(),
           "rewardId",
           data.id(),
           "requester",
           Objects.toString(requester, "")
         )
       );
-      sendFailureMessage(
-        rewardTitle,
-        requester,
-        null,
-        RefundResult.FAILED
+      return sendNotice(
+        failureMessage(rewardTitle, requester, null, RefundResult.FAILED)
       );
-      return CompletableFuture.completedFuture(null);
     }
     final CompletableFuture<MediaRPC.@Nullable AddMediaResponse> pending;
     try {
@@ -92,60 +188,56 @@ public class KickReward {
           redemptionId,
           input,
           requester,
-          recipientId,
+          recipientId(),
           SYSTEM
         )
       );
     } catch (RuntimeException e) {
       logMediaFailure(redemptionId, e);
-      // Internal failure details are not exposed to the viewer.
-      decline(redemptionId, rewardTitle, requester, null);
-      return CompletableFuture.completedFuture(null);
+      return decline(redemptionId, rewardTitle, requester, null);
     }
-    return pending.handle((response, error) -> {
-      if (error != null) {
-        logMediaFailure(redemptionId, error);
-        // Internal failure details are not exposed to the viewer.
-        decline(redemptionId, rewardTitle, requester, null);
-        return null;
-      }
-      var mediaId = response == null ? null : response.id();
-      if (mediaId == null || mediaId.isBlank()) {
-        var reason = Optional.ofNullable(response)
-          .map(MediaRPC.AddMediaResponse::message)
-          .filter(message -> !message.isBlank())
-          .orElse(null);
-        log.warn(
-          "Media was not added from reward",
+    return pending
+      .thenCompose(response -> {
+        var mediaId = response == null ? null : response.id();
+        if (mediaId == null || mediaId.isBlank()) {
+          var reason = Optional.ofNullable(response)
+            .map(MediaRPC.AddMediaResponse::message)
+            .filter(message -> !message.isBlank())
+            .orElse(null);
+          log.warn(
+            "Media was not added from reward",
+            Map.of(
+              "redemptionId",
+              redemptionId,
+              "recipientId",
+              recipientId(),
+              "rewardId",
+              data.id(),
+              "message",
+              Objects.toString(reason, "empty response")
+            )
+          );
+          return decline(redemptionId, rewardTitle, requester, reason);
+        }
+        log.info(
+          "Added media from reward",
           Map.of(
+            "mediaId",
+            mediaId,
             "redemptionId",
             redemptionId,
             "recipientId",
-            recipientId,
+            recipientId(),
             "rewardId",
-            data.id(),
-            "message",
-            Objects.toString(reason, "empty response")
+            data.id()
           )
         );
-        decline(redemptionId, rewardTitle, requester, reason);
-        return null;
-      }
-      log.info(
-        "Added media from reward",
-        Map.of(
-          "mediaId",
-          mediaId,
-          "redemptionId",
-          redemptionId,
-          "recipientId",
-          recipientId,
-          "rewardId",
-          data.id()
-        )
-      );
-      return null;
-    });
+        return CompletableFuture.<Void>completedFuture(null);
+      })
+      .exceptionallyCompose(error -> {
+        logMediaFailure(redemptionId, error);
+        return decline(redemptionId, rewardTitle, requester, null);
+      });
   }
 
   private void logMediaFailure(String redemptionId, Throwable error) {
@@ -155,7 +247,7 @@ public class KickReward {
         "redemptionId",
         redemptionId,
         "recipientId",
-        recipientId,
+        recipientId(),
         "rewardId",
         data.id(),
         "error",
@@ -164,26 +256,39 @@ public class KickReward {
     );
   }
 
-  private void decline(
+  private CompletableFuture<Void> decline(
     String redemptionId,
     String rewardTitle,
     String requester,
     @Nullable String reason
   ) {
-    kick()
+    return reject(redemptionId, result ->
+      failureMessage(rewardTitle, requester, reason, result)
+    );
+  }
+
+  public CompletableFuture<Void> denyAccess(
+    String redemptionId,
+    String requester
+  ) {
+    return reject(redemptionId, result -> denialMessage(requester, result));
+  }
+
+  private CompletableFuture<Void> reject(
+    String redemptionId,
+    Function<RefundResult, String> notice
+  ) {
+    return account
+      .client()
       .thenCompose(kick ->
         refund(kick, redemptionId).thenCompose(result ->
-          sendFailureMessage(kick, rewardTitle, requester, reason, result)
+          sendNotice(notice.apply(result))
         )
       )
       .exceptionally(error -> {
         logRefundFailure(redemptionId, error);
         return null;
       });
-  }
-
-  private CompletableFuture<KickClient> kick() {
-    return kickFactory.create(recipientId, refreshTokenId);
   }
 
   private CompletableFuture<RefundResult> refund(
@@ -211,7 +316,7 @@ public class KickReward {
       "Failed to return reward points",
       Map.of(
         "recipientId",
-        recipientId,
+        recipientId(),
         "redemptionId",
         redemptionId,
         "error",
@@ -226,11 +331,9 @@ public class KickReward {
   ) {
     var envelope = Optional.ofNullable(response).map(DataWrapper::data);
     if (envelope.isEmpty()) {
-      // A 200 without the data envelope is not evidence that the points were
-      // returned: report the refund as failed instead of claiming success.
       log.error(
         "Kick reject response had no data",
-        Map.of("recipientId", recipientId, "redemptionId", redemptionId)
+        Map.of("recipientId", recipientId(), "redemptionId", redemptionId)
       );
       return RefundResult.FAILED;
     }
@@ -238,7 +341,7 @@ public class KickReward {
     if (failures.isEmpty()) {
       log.info(
         "Returned reward points",
-        Map.of("recipientId", recipientId, "redemptionId", redemptionId)
+        Map.of("recipientId", recipientId(), "redemptionId", redemptionId)
       );
       return RefundResult.REFUNDED;
     }
@@ -247,11 +350,9 @@ public class KickReward {
       .map(it -> Objects.toString(it.reason(), "unknown"))
       .toList();
     if (reasons.stream().anyMatch("NOT_PENDING"::equalsIgnoreCase)) {
-      // The streamer accepted or rejected the redemption first: the points are
-      // already settled and there is nothing to return.
       log.info(
         "Redemption was already resolved, skipping the decline",
-        Map.of("recipientId", recipientId, "redemptionId", redemptionId)
+        Map.of("recipientId", recipientId(), "redemptionId", redemptionId)
       );
       return RefundResult.ALREADY_RESOLVED;
     }
@@ -259,7 +360,7 @@ public class KickReward {
       "Kick did not reject the reward redemption",
       Map.of(
         "recipientId",
-        recipientId,
+        recipientId(),
         "redemptionId",
         redemptionId,
         "reasons",
@@ -269,35 +370,11 @@ public class KickReward {
     return RefundResult.FAILED;
   }
 
-  private void sendFailureMessage(
-    String rewardTitle,
-    String requester,
-    @Nullable String reason,
-    RefundResult result
-  ) {
-    kick()
-      .thenCompose(kick ->
-        sendFailureMessage(kick, rewardTitle, requester, reason, result)
-      )
-      .exceptionally(error -> {
-        logChatFailure(error);
-        return null;
-      });
-  }
-
-  private CompletableFuture<Void> sendFailureMessage(
-    KickClient kick,
-    String rewardTitle,
-    String requester,
-    @Nullable String reason,
-    RefundResult result
-  ) {
-    var content = failureMessage(rewardTitle, requester, reason, result);
+  private CompletableFuture<Void> sendNotice(String content) {
     try {
-      return kick
-        .sendChatMessage(
-          new SendChatMessageRequest(content, CHAT_MESSAGE_TYPE, kickId)
-        )
+      return account
+        .chat()
+        .sendMessage(content)
         .handle((response, error) -> {
           if (error != null) {
             logChatFailure(error);
@@ -310,7 +387,7 @@ public class KickReward {
           if (!Boolean.TRUE.equals(sent)) {
             log.warn(
               "Kick did not send the reward failure message",
-              Map.of("recipientId", recipientId, "rewardId", data.id())
+              Map.of("recipientId", recipientId(), "rewardId", data.id())
             );
           }
           return null;
@@ -326,7 +403,7 @@ public class KickReward {
       "Failed to report reward failure in chat",
       Map.of(
         "recipientId",
-        recipientId,
+        recipientId(),
         "rewardId",
         data.id(),
         "error",
@@ -341,23 +418,37 @@ public class KickReward {
     @Nullable String reason,
     RefundResult result
   ) {
-    var message = new StringBuilder()
-      .append('@')
-      .append(requester)
-      .append(", не удалось добавить награду «")
-      .append(rewardTitle)
-      .append("»");
+    var message =
+      "@" + requester + ", не удалось добавить награду «" + rewardTitle + "»";
     if (reason != null && !reason.isBlank()) {
-      message.append(": ").append(truncate(reason, MAX_REASON_LENGTH));
+      message += ": " + truncate(reason, MAX_REASON_LENGTH);
     }
-    message.append(
-      switch (result) {
-        case REFUNDED -> ". Баллы за награду возвращены.";
-        case ALREADY_RESOLVED -> ". Награда уже была обработана.";
-        case FAILED -> ". Баллы вернуть автоматически не удалось, обратитесь к стримеру.";
-      }
+    return message + failureSuffix(result);
+  }
+
+  private static String denialMessage(String requester, RefundResult result) {
+    return (
+      "@" +
+      requester +
+      ", награда недоступна: этот заказ доступен не всем зрителям" +
+      denialSuffix(result)
     );
-    return message.toString();
+  }
+
+  private static String failureSuffix(RefundResult result) {
+    return switch (result) {
+      case REFUNDED -> ". Баллы за награду возвращены.";
+      case ALREADY_RESOLVED -> ". Награда уже была обработана.";
+      case FAILED -> ". Баллы вернуть автоматически не удалось, обратитесь к стримеру.";
+    };
+  }
+
+  private static String denialSuffix(RefundResult result) {
+    return switch (result) {
+      case REFUNDED -> ". Баллы возвращены.";
+      case ALREADY_RESOLVED -> ". Награда уже была обработана.";
+      case FAILED -> ". Баллы вернуть автоматически не удалось, обратитесь к стримеру.";
+    };
   }
 
   private static String truncate(String value, int maxLength) {

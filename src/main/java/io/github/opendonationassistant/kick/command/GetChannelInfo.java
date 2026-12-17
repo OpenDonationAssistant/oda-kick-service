@@ -1,5 +1,6 @@
 package io.github.opendonationassistant.kick.command;
 
+import io.github.opendonationassistant.commons.problem.ApiProblem;
 import io.github.opendonationassistant.integration.KickWebClient;
 import io.github.opendonationassistant.kick.account.KickAccountRepository;
 import io.micronaut.http.HttpResponse;
@@ -13,7 +14,9 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import jakarta.inject.Inject;
 import java.util.concurrent.CompletableFuture;
+import org.jspecify.annotations.Nullable;
 import org.zalando.problem.Problem;
+import org.zalando.problem.Status;
 
 @Controller
 public class GetChannelInfo {
@@ -48,8 +51,16 @@ public class GetChannelInfo {
   public CompletableFuture<HttpResponse<ChannelInfo>> getChannelInfo(
     @Body GetChannelInfoCommand command
   ) {
+    final var tokenId = command.tokenId();
+    if (tokenId == null || tokenId.isBlank()) {
+      throw Problem.builder()
+        .withStatus(Status.BAD_REQUEST)
+        .withTitle("Bad Request")
+        .withDetail("tokenId is required")
+        .build();
+    }
     return accountRepository
-      .findByRefreshTokenId(command.tokenId())
+      .findByRefreshTokenId(tokenId)
       .thenCompose(account ->
         account
           .map(a ->
@@ -60,16 +71,18 @@ public class GetChannelInfo {
               )
           )
           .orElseThrow(() ->
-            Problem.builder()
-              .withTitle("Account not found")
-              .withDetail(command.tokenId())
-              .build()
+            ApiProblem.of(
+              Status.NOT_FOUND,
+              "account_not_found",
+              "Account not found",
+              "No Kick account is linked to token " + tokenId
+            )
           )
       );
   }
 
   @Serdeable
-  public static record GetChannelInfoCommand(String tokenId) {}
+  public static record GetChannelInfoCommand(@Nullable String tokenId) {}
 
   @Serdeable
   public static record ChannelInfo(Chatroom chatroom) {}

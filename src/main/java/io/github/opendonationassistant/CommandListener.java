@@ -25,6 +25,8 @@ public class CommandListener {
       QUEUE,
       "command.UnsubscribeKickEventsCommand",
       QUEUE,
+      "command.UnlinkKickAccount",
+      QUEUE,
       "command.LinkKickAccount",
       QUEUE,
       "command.SendKickMessageCommand",
